@@ -97,4 +97,6 @@ class FuturaNumber(FuturaEntity, NumberEntity):
         return self.coordinator.data.get(self.entity_description.key)
 
     async def async_set_native_value(self, value: float) -> None:
-        await self.coordinator.async_write(self.entity_description.key, value)
+        await self.coordinator.async_write(
+            self.entity_description.key, value, context=self._context
+        )

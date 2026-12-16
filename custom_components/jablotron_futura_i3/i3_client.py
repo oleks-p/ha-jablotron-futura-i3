@@ -790,6 +790,17 @@ class FuturaI3Client:
     def can_write(self, address: int) -> bool:
         return address in self._writers
 
+    def hold(self, words: dict[tuple[Table, int], int]) -> bool:
+        """Hold these words after a write: its echo, or what it replaced.
+
+        A write shows its words at once; once judged, the cache holds what the
+        controller said, or the old words if it said nothing. True if any moved.
+        """
+        moved = False
+        for (table, address), word in words.items():
+            moved = self._store(table, address, word) or moved
+        return moved
+
     async def write_single(self, address: int, value: int) -> None:
         ch = self._writers.get(address)
         if ch is None or ch.words != 1:

@@ -83,7 +83,11 @@ class FuturaSwitch(FuturaEntity, SwitchEntity):
         return None if value is None else bool(value)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
-        await self.coordinator.async_write(self.entity_description.key, 1)
+        await self.coordinator.async_write(
+            self.entity_description.key, 1, context=self._context
+        )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.async_write(self.entity_description.key, 0)
+        await self.coordinator.async_write(
+            self.entity_description.key, 0, context=self._context
+        )

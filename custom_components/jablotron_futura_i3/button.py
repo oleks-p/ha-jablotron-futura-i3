@@ -92,6 +92,8 @@ class FuturaButton(FuturaEntity, ButtonEntity):
         if description.register is None:
             # Registers 1-5 are contiguous, so one FC16 write clears them all
             # rather than racing five separate writes over a single socket.
-            await self.coordinator.async_stop_all_functions()
+            await self.coordinator.async_stop_all_functions(context=self._context)
             return
-        await self.coordinator.async_write(description.register, description.seconds)
+        await self.coordinator.async_write(
+            description.register, description.seconds, context=self._context
+        )

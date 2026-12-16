@@ -82,17 +82,21 @@ class FuturaFan(FuturaEntity, FanEntity):
 
     async def async_set_percentage(self, percentage: int) -> None:
         if percentage == 0:
-            await self.coordinator.async_write("ventilation", MODE_OFF)
+            await self.coordinator.async_write(
+                "ventilation", MODE_OFF, context=self._context
+            )
             return
         level = math.ceil(percentage_to_ranged_value(LEVEL_RANGE, percentage))
         await self.coordinator.async_write(
-            "ventilation", max(1, min(5, int(level)))
+            "ventilation", max(1, min(5, int(level))), context=self._context
         )
 
     async def async_set_preset_mode(self, preset_mode: str) -> None:
         if preset_mode != PRESET_AUTO:
             raise ValueError(f"unsupported preset {preset_mode}")
-        await self.coordinator.async_write("ventilation", MODE_AUTO)
+        await self.coordinator.async_write(
+            "ventilation", MODE_AUTO, context=self._context
+        )
 
     async def async_turn_on(
         self,
@@ -105,7 +109,11 @@ class FuturaFan(FuturaEntity, FanEntity):
         elif percentage:
             await self.async_set_percentage(percentage)
         else:
-            await self.coordinator.async_write("ventilation", MODE_AUTO)
+            await self.coordinator.async_write(
+                "ventilation", MODE_AUTO, context=self._context
+            )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
-        await self.coordinator.async_write("ventilation", MODE_OFF)
+        await self.coordinator.async_write(
+            "ventilation", MODE_OFF, context=self._context
+        )

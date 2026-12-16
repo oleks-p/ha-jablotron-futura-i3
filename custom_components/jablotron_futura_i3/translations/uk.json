@@ -1208,5 +1208,13 @@
         "hi_lo_swapped": "Спершу старше слово, байти переставлено"
       }
     }
+  },
+  "exceptions": {
+    "write_not_applied": {
+      "message": "Futura не застосувала {key}: записано {expected}, контролер повідомляє {actual}."
+    },
+    "write_no_answer": {
+      "message": "Контролер Futura не відповів на запис {key}: записано {expected}, лишається {actual}."
+    }
   }
 }

@@ -99,6 +99,12 @@ class Reg:
     available_if: str | None = None
     # Free-form notes surfaced in diagnostics.
     note: str = ""
+    # A code or password: a write of it is sent and not judged, as the register
+    # reads back a lock state rather than the code, and never reported.
+    secret: bool = False
+    # A timer the unit counts down by itself, so its echo may read lower than
+    # it was written.
+    countdown: bool = False
 
     @property
     def words(self) -> int:
@@ -342,20 +348,20 @@ def _controls() -> list[Reg]:
             note="0 = off, 1-5 = preset level, 6 = automatic"),
         Reg("boost_timer", Table.HOLDING, 1, writable=True, unit="s",
             device_class="duration", name="Boost remaining",
-            min_value=0, max_value=7200, step=60),
+            min_value=0, max_value=7200, step=60, countdown=True),
         Reg("circulation_timer", Table.HOLDING, 2, writable=True, unit="s",
             device_class="duration", name="Circulation remaining",
-            min_value=0, max_value=7200, step=60),
+            min_value=0, max_value=7200, step=60, countdown=True),
         Reg("overpressure_timer", Table.HOLDING, 3, writable=True, unit="s",
             device_class="duration", name="Overpressure remaining",
-            min_value=0, max_value=7200, step=60),
+            min_value=0, max_value=7200, step=60, countdown=True),
         # The app allows ten hours for both, beyond what the map documents.
         Reg("night_timer", Table.HOLDING, 4, writable=True, unit="s",
             device_class="duration", name="Night mode remaining",
-            min_value=0, max_value=36000, step=60),
+            min_value=0, max_value=36000, step=60, countdown=True),
         Reg("party_timer", Table.HOLDING, 5, writable=True, unit="s",
             device_class="duration", name="Party mode remaining",
-            min_value=0, max_value=36000, step=60),
+            min_value=0, max_value=36000, step=60, countdown=True),
         Reg("away_begin", Table.HOLDING, 6, Kind.U32, writable=True,
             name="Away begins", note="unix timestamp in LOCAL time, 0 = off"),
         Reg("away_end", Table.HOLDING, 8, Kind.U32, writable=True,
@@ -494,7 +500,8 @@ def _external() -> list[Reg]:
             Reg(f"ext_button_{slot}_timer", Table.HOLDING, base + 2, writable=True,
                 tier=Tier.SLOW, unit="s", device_class="duration",
                 name=f"External button {slot} timer",
-                min_value=0, max_value=10800, step=60, available_if=gate),
+                min_value=0, max_value=10800, step=60, available_if=gate,
+                countdown=True),
             Reg(f"ext_button_{slot}_active", Table.HOLDING, base + 3, writable=True,
                 tier=Tier.SLOW, name=f"External button {slot} active",
                 available_if=gate, note="limited to 3 hours by the unit"),
@@ -512,13 +519,14 @@ def is_external_reading(reg: Reg) -> bool:
 def _service() -> list[Reg]:
     return [
         Reg("access_code", Table.HOLDING, 900, writable=True, tier=Tier.SLOW,
-            name="Service access code", diagnostic=True, enabled_default=False),
+            name="Service access code", diagnostic=True, enabled_default=False,
+            secret=True),
         Reg("user_password", Table.HOLDING, 920, writable=True, tier=Tier.SLOW,
             name="User password", diagnostic=True, enabled_default=False,
-            note="65535 means unused"),
+            note="65535 means unused", secret=True),
         Reg("password_timeout", Table.HOLDING, 922, writable=True, tier=Tier.SLOW,
             unit="s", name="Password timeout", diagnostic=True,
-            enabled_default=False),
+            enabled_default=False, secret=True),
     ]
 
 

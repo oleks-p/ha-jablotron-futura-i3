@@ -8,25 +8,36 @@ the Modbus integration uses, so every entity reads the same.
 
 A periodic refresh remains, but it reads nothing. It re-checks the controller's
 heartbeat so a silent controller does take the entities unavailable.
+
+A write is a command to the controller, which answers by publishing the
+register's new value. Each write waits for that echo and is judged by it, then
+reported on the event bus, as the Modbus integration reports its read-backs.
 """
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
+from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
+from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as ha_dt
 
 from .const import (
+    COUNTDOWN_TOLERANCE,
     DEFAULT_NAME,
     DOMAIN,
+    ECHO_TIMEOUT,
+    EVENT_WRITTEN,
     LIVENESS_INTERVAL,
     MIN_FIRMWARE,
     NTC_DISCONNECTED_RAW,
@@ -117,6 +128,57 @@ def decode_register(reg: Reg, words: list[int], offset: int) -> Any:
     return raw
 
 
+#: The five registers `async_stop_all_functions` clears, in address order.
+_FUNCTION_TIMERS = (
+    "boost_timer",
+    "circulation_timer",
+    "overpressure_timer",
+    "night_timer",
+    "party_timer",
+)
+
+#: Single-register holding values by address, so a raw write to a modelled
+#: address is reported under that register's name and treated by its rules.
+_HOLDING_BY_ADDRESS: dict[int, Reg] = {
+    reg.address: reg
+    for reg in REGISTERS
+    if reg.table is Table.HOLDING and reg.words == 1
+}
+
+
+@dataclass
+class _WriteItem:
+    """One register of a write: what was sent for it, and how to judge it."""
+
+    key: str
+    address: int
+    words: list[int]
+    #: None for an address the map does not model.
+    reg: Reg | None
+
+    @property
+    def slots(self) -> list[tuple[Table, int]]:
+        return [(Table.HOLDING, self.address + i) for i in range(len(self.words))]
+
+    @property
+    def secret(self) -> bool:
+        return self.reg is not None and self.reg.secret
+
+    def decode(self, words: list[int]) -> Any:
+        if self.reg is None:
+            return words[0]
+        return decode_register(self.reg, words, 0)
+
+    def matches(self, got: list[int]) -> bool:
+        """Raw words, compared exactly, so a scaled value needs no tolerance."""
+        if self.reg is not None and self.reg.countdown:
+            # Already counting down by the time it was echoed; a 0 stays 0
+            # because nothing can read below it.
+            written = self.words[0]
+            return written - COUNTDOWN_TOLERANCE <= got[0] <= written
+        return got == self.words
+
+
 def bits_to_flags(value: int, table: dict[int, str], prefix: str) -> dict[str, bool]:
     return {f"{prefix}{name}": bool(value >> bit & 1) for bit, name in table.items()}
 
@@ -165,6 +227,11 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             Store(hass, STORE_VERSION, store_key) if store_key else None
         )
         self._pending: CALLBACK_TYPE | None = None
+        # One write sequence at a time: a second write to the same register
+        # must not take the first one's echo for its own.
+        self._write_lock = asyncio.Lock()
+        #: What the last writes did, same record as the event minus the entry.
+        self.write_log: deque[dict[str, Any]] = deque(maxlen=20)
         self.data = FuturaData()
         client.add_listener(self._on_publish)
 
@@ -430,27 +497,222 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         if self.client.problem() is None:
             self.async_set_updated_data(self._build())
 
-    async def async_write(self, key: str, value: float) -> None:
+    async def _reported_write(
+        self,
+        items: list[_WriteItem],
+        send: Callable[[], Awaitable[None]],
+        context: Context | None = None,
+    ) -> None:
+        """Send one write, wait for the controller's echo, report each register.
+
+        `items` are the holding registers `send` writes. A register is judged
+        by its echo: the controller publishes a channel when its value changes,
+        and answers a command with the value it then holds. So a register whose
+        word is already held owes no echo: it is sent -- the held word may be
+        stale -- and neither waited for nor reported. Nor is a code, whose
+        register reads back a lock state, or a register never published, with
+        no word to compare the echo with.
+
+        Whatever happens to the others, one event per register fires before
+        this raises, so a schedule or a scene that nobody is watching is heard
+        as well as a person tapping a control.
+        """
+        failure: Exception | None = None
+        # One sequence at a time: a second write to the same register must not
+        # be armed, sent or judged while this one waits for its echo.
+        async with self._write_lock:
+            judged: list[tuple[_WriteItem, list[int]]] = []
+            for item in items:
+                if item.secret:
+                    continue
+                old = self.client.words_for(Table.HOLDING, item.address, len(item.words))
+                if old is None or old == item.words:
+                    continue
+                judged.append((item, old))
+
+            echoes: dict[tuple[Table, int], int | None] = {}
+            if self.client.problem() is None:
+                # Armed before the command goes out: the echo can come back
+                # before the publish call has even returned.
+                watch = self.client.watch(
+                    slot for item, _ in judged for slot in item.slots
+                )
+                try:
+                    await send()
+                except BaseException as err:
+                    watch.close()
+                    if not isinstance(err, Exception):
+                        raise
+                    # Part of a run of commands may have gone out, and been
+                    # answered, before the one that failed.
+                    failure = err
+                    echoes = dict(watch.words)
+                else:
+                    self._after_write()
+                    echoes = await watch.wait(ECHO_TIMEOUT)
+
+            records = self._records(judged, echoes)
+            # Nothing moves for a write never sent: the old words are still held.
+            if self._hold(judged, echoes):
+                self._after_write()
+            for record in records:
+                self.write_log.append(record)
+                self._fire_written(record, context)
+
+        if failure is not None:
+            raise failure
+        for record in records:
+            if record["outcome"] != "applied":
+                raise self._write_error(record)
+
+    def _hold(
+        self,
+        judged: list[tuple[_WriteItem, list[int]]],
+        echoes: dict[tuple[Table, int], int | None],
+    ) -> bool:
+        """Hold each register's echo, or the words before the write if none came.
+
+        A write is shown at once; once it is judged the entity shows what the
+        controller holds, not a change the unit never made.
+        """
+        words: dict[tuple[Table, int], int] = {}
+        for item, old in judged:
+            got = [echoes.get(slot) for slot in item.slots]
+            kept = old if None in got else got
+            words.update(zip(item.slots, kept, strict=True))
+        return self.client.hold(words)
+
+    @staticmethod
+    def _records(
+        judged: list[tuple[_WriteItem, list[int]]],
+        echoes: dict[tuple[Table, int], int | None],
+    ) -> list[dict[str, Any]]:
+        """One record per register: what was asked, what was seen, what came of it."""
+        at = ha_dt.utcnow().isoformat()
+        records: list[dict[str, Any]] = []
+        for item, old in judged:
+            got = [echoes.get(slot) for slot in item.slots]
+            read_back = None
+            if None in got:
+                outcome = "no_answer"
+            else:
+                words = [word for word in got if word is not None]
+                read_back = item.decode(words)
+                outcome = "applied" if item.matches(words) else "not_applied"
+            records.append(
+                {
+                    "at": at,
+                    "key": item.key,
+                    "table": Table.HOLDING.value,
+                    "address": item.address,
+                    "old": item.decode(old),
+                    "new": item.decode(item.words),
+                    "read_back": read_back,
+                    "applied": outcome == "applied",
+                    "outcome": outcome,
+                }
+            )
+        return records
+
+    def _fire_written(
+        self, record: dict[str, Any], context: Context | None = None
+    ) -> None:
+        """Tell the bus. Reporting must never be what breaks a write."""
+        try:
+            self.hass.bus.async_fire(
+                EVENT_WRITTEN,
+                {**record, "entry_id": self.config_entry.entry_id},
+                context=context,
+            )
+        except Exception:  # noqa: BLE001 - the caller's error matters more
+            _LOGGER.warning("Could not report the write of %s", record["key"],
+                            exc_info=True)
+
+    @staticmethod
+    def _write_error(record: dict[str, Any]) -> HomeAssistantError:
+        """The caller's error: not applied shows the echo, no answer what stays."""
+        not_applied = record["outcome"] == "not_applied"
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key=f"write_{record['outcome']}",
+            translation_placeholders={
+                "key": record["key"],
+                "expected": str(record["new"]),
+                "actual": str(record["read_back"] if not_applied else record["old"]),
+            },
+        )
+
+    async def async_write(
+        self, key: str, value: float, context: Context | None = None
+    ) -> None:
         """Write a register by key, scaling and encoding as its type requires."""
         reg = BY_KEY[key]
         if not reg.writable or reg.table is not Table.HOLDING:
             raise ValueError(f"{key} is not writable")
 
         if reg.kind is Kind.U32:
-            await self.client.write_multiple(reg.address, encode_u32(int(value)))
+            words = encode_u32(int(value))
+
+            async def send() -> None:
+                await self.client.write_multiple(reg.address, words)
         else:
             raw = int(round(value / reg.scale)) if reg.scale != 1.0 else int(value)
-            await self.client.write_single(reg.address, raw & 0xFFFF)
-        self._after_write()
+            words = [raw & 0xFFFF]
 
-    async def async_write_raw(self, table: str, address: int, value: int) -> None:
+            async def send() -> None:
+                await self.client.write_single(reg.address, words[0])
+
+        await self._reported_write([_WriteItem(key, reg.address, words, reg)], send, context)
+
+    async def async_write_raw(
+        self, table: str, address: int, value: int, context: Context | None = None
+    ) -> None:
         """Escape hatch for registers the map does not model."""
         if table != Table.HOLDING.value:
             raise ValueError("only holding registers are writable")
-        await self.client.write_single(address, value)
-        self._after_write()
+        words = [value & 0xFFFF]
+        # A modelled address keeps its name, scale and flags: a raw write of the
+        # service code is still a secret, and a raw write of a timer a countdown.
+        reg = _HOLDING_BY_ADDRESS.get(address)
+        key = reg.key if reg else f"holding_{address}"
 
-    async def async_stop_all_functions(self) -> None:
-        """Clear boost, circulation, overpressure, night and party at once."""
-        await self.client.write_multiple(1, [0, 0, 0, 0, 0])
-        self._after_write()
+        async def send() -> None:
+            await self.client.write_single(address, value)
+
+        await self._reported_write([_WriteItem(key, address, words, reg)], send, context)
+
+    async def async_stop_all_functions(self, context: Context | None = None) -> None:
+        """Clear boost, circulation, overpressure, night and party at once.
+
+        Five commands, one per timer channel; only the timers that were running
+        owe an echo, so only those are reported.
+        """
+        items = [
+            _WriteItem(key, reg.address, [0], reg)
+            for key in _FUNCTION_TIMERS
+            for reg in (BY_KEY[key],)
+        ]
+
+        async def send() -> None:
+            await self.client.write_multiple(1, [0, 0, 0, 0, 0])
+
+        await self._reported_write(items, send, context)
+
+    async def async_write_away(
+        self, begin: int, end: int, context: Context | None = None
+    ) -> None:
+        """Set the away period: both timestamps, reported per timestamp."""
+        words = encode_u32(begin) + encode_u32(end)
+        items = [
+            _WriteItem("away_begin", 6, words[:2], BY_KEY["away_begin"]),
+            _WriteItem("away_end", 8, words[2:], BY_KEY["away_end"]),
+        ]
+
+        async def send() -> None:
+            await self.client.write_multiple(6, words)
+
+        await self._reported_write(items, send, context)
+
+    async def async_clear_away(self, context: Context | None = None) -> None:
+        """Clear the away period: both timestamps to 0."""
+        await self.async_write_away(0, 0, context)

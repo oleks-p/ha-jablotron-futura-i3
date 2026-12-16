@@ -158,7 +158,9 @@ class FuturaSelect(FuturaEntity, SelectEntity):
 
     async def async_select_option(self, option: str) -> None:
         raw = self.entity_description.mapping[option]
-        await self.coordinator.async_write(self.entity_description.register, raw)
+        await self.coordinator.async_write(
+            self.entity_description.register, raw, context=self._context
+        )
 
 
 class FuturaSchematicSelect(FuturaEntity, SelectEntity, RestoreEntity):

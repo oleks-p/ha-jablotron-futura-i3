@@ -178,18 +178,22 @@ class FuturaClimate(FuturaEntity, ClimateEntity):
     async def async_set_temperature(self, **kwargs: Any) -> None:
         temperature = kwargs.get(ATTR_TEMPERATURE)
         if temperature is not None:
-            await self.coordinator.async_write("temperature_setpoint", temperature)
+            await self.coordinator.async_write(
+                "temperature_setpoint", temperature, context=self._context
+            )
 
     async def async_set_fan_mode(self, fan_mode: str) -> None:
         """A preset level or automatic — one write either way."""
         level = MODE_AUTO if fan_mode == FAN_AUTO else int(fan_mode)
         self._last_level = level
-        await self.coordinator.async_write("ventilation", level)
+        await self.coordinator.async_write("ventilation", level, context=self._context)
 
     async def async_set_hvac_mode(self, hvac_mode: HVACMode) -> None:
         """Turn the unit off, or run it with heating, cooling, or neither."""
         if hvac_mode == HVACMode.OFF:
-            await self.coordinator.async_write("ventilation", MODE_OFF)
+            await self.coordinator.async_write(
+                "ventilation", MODE_OFF, context=self._context
+            )
             return
 
         # Set the aux registers before the speed. Coming out of `off` that means
@@ -197,8 +201,12 @@ class FuturaClimate(FuturaEntity, ClimateEntity):
         # whatever heating state it was left in.
         for mode, key in _AUX.items():
             if key in self.coordinator.data.values:
-                await self.coordinator.async_write(key, 1 if mode == hvac_mode else 0)
+                await self.coordinator.async_write(
+                    key, 1 if mode == hvac_mode else 0, context=self._context
+                )
 
         level = self.coordinator.data.get("ventilation")
         if level is None or int(level) == MODE_OFF:
-            await self.coordinator.async_write("ventilation", self._last_level)
+            await self.coordinator.async_write(
+                "ventilation", self._last_level, context=self._context
+            )

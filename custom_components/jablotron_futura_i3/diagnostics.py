@@ -71,6 +71,8 @@ async def async_get_config_entry_diagnostics(
         "flags": dict(data.flags),
         "present": sorted(data.present),
         "topology": data.topology,
+        # Codes are never reported, so the log is safe to share.
+        "write_log": list(coordinator.write_log),
         # Raw words reproduce a decoding problem without access to the unit.
         "raw_registers": {
             key: words

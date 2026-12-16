@@ -39,7 +39,7 @@ from .const import (
     SERVICE_WRITE_REGISTER,
     TIMER_LIMITS,
 )
-from .coordinator import FuturaCoordinator, encode_u32
+from .coordinator import FuturaCoordinator
 from .i3_client import WORD_ORDER_AUTO, FuturaConnectionError, FuturaI3Client
 from .i3_layout import Channel
 from .migration import async_take_over, parse_seed
@@ -377,16 +377,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
         # and the register map exposes no clock to compare against -- only the
         # RTC battery voltage. Left as one request because it is the better
         # reading of the spec, not because it fixed anything.
-        await coordinator.client.write_multiple(
-            6, encode_u32(begin_ts) + encode_u32(end_ts)
-        )
-        await coordinator.async_request_refresh()
+        await coordinator.async_write_away(begin_ts, end_ts, context=call.context)
 
     async def clear_away(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
-        await coordinator.client.write_multiple(6, [0, 0])
-        await coordinator.client.write_multiple(8, [0, 0])
-        await coordinator.async_request_refresh()
+        await coordinator.async_clear_away(context=call.context)
 
     async def set_function(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
@@ -397,7 +392,9 @@ def _async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(
                 f"{function} accepts {low}-{high} seconds, got {duration}"
             )
-        await coordinator.async_write(f"{function}_timer", duration)
+        await coordinator.async_write(
+            f"{function}_timer", duration, context=call.context
+        )
 
     async def set_external_sensor(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
@@ -405,7 +402,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         base = 300 + (index - 1) * 10
         # Through the coordinator, so the slot's entities appear and show the
         # values straight away rather than at the next slow poll.
-        await coordinator.async_write_raw("holding", base, 1)
+        await coordinator.async_write_raw("holding", base, 1, context=call.context)
         for offset, key, scale in (
             (2, "temperature", 10),
             (3, "humidity", 1),
@@ -414,23 +411,29 @@ def _async_register_services(hass: HomeAssistant) -> None:
         ):
             if key in call.data:
                 raw = int(round(float(call.data[key]) * scale))
-                await coordinator.async_write_raw("holding", base + offset, raw & 0xFFFF)
+                await coordinator.async_write_raw(
+                    "holding", base + offset, raw & 0xFFFF, context=call.context
+                )
 
     async def unlock_service(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
+        # Through the coordinator, as a secret: sent, and neither judged nor
+        # reported, so the only error left is the command not going out.
         try:
-            await coordinator.client.write_single(900, call.data["code"])
+            await coordinator.async_write_raw(
+                "holding", 900, call.data["code"], context=call.context
+            )
         except Exception as err:  # noqa: BLE001 - reported, not fatal
             raise ServiceValidationError(
                 "The unit refused the service code; registers at 900 and above "
                 f"stay locked on consumer firmware ({err})"
             ) from err
-        await coordinator.async_request_refresh()
 
     async def write_register(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
         await coordinator.async_write_raw(
-            "holding", call.data["address"], call.data["value"]
+            "holding", call.data["address"], call.data["value"],
+            context=call.context,
         )
 
     for name, handler, schema in (

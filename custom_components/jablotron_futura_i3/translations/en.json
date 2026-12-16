@@ -1208,5 +1208,13 @@
         "hi_lo_swapped": "High word first, bytes swapped"
       }
     }
+  },
+  "exceptions": {
+    "write_not_applied": {
+      "message": "The Futura did not apply {key}: wrote {expected}, its controller reports {actual}."
+    },
+    "write_no_answer": {
+      "message": "No answer from the Futura's controller to the write of {key}: wrote {expected}, it stays at {actual}."
+    }
   }
 }

@@ -36,6 +36,20 @@ PUBLISH_DEBOUNCE: Final = 0.5
 STORE_VERSION: Final = 1
 STORE_SAVE_DELAY: Final = 30
 
+# Fired once per register a write was asked to change, whatever came of it, so
+# an automation can hear a command the unit did not take. Same fields as the
+# Modbus integration's event.
+EVENT_WRITTEN: Final = f"{DOMAIN}_written"
+
+# The controller answers a command by publishing the register's new value, in
+# about a second; a write with no answer by then is reported as such. The same
+# deadline as the platform's check of other i3 commands.
+ECHO_TIMEOUT: Final = 10
+
+# A countdown timer starts counting the moment it is written, so its echo may
+# read this many seconds lower than written. As in the Modbus integration.
+COUNTDOWN_TOLERANCE: Final = 5
+
 # Register map v4.00 requires firmware FUA.P.05.00 or newer.
 MIN_FIRMWARE: Final = (5, 0)
 
