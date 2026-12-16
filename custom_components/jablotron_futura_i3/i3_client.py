@@ -42,6 +42,7 @@ Three properties of the controller shape everything here:
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import math
 import time
@@ -214,6 +215,49 @@ def format_number(value: float) -> str:
     return f"{number:.6f}".rstrip("0").rstrip(".")
 
 
+class EchoWatch:
+    """The words the controller echoed for a set of register slots.
+
+    The controller publishes a channel's value when it changes, and answers a
+    command with the value it now holds. A watch armed before the command goes
+    out keeps whatever arrives, even a word equal to the one already cached.
+    """
+
+    def __init__(
+        self, client: FuturaI3Client, slots: Iterable[tuple[Table, int]]
+    ) -> None:
+        self._client: FuturaI3Client | None = client
+        self.slots: frozenset[tuple[Table, int]] = frozenset(slots)
+        self.words: dict[tuple[Table, int], int] = {}
+        self._done = asyncio.Event()
+        if not self.slots:
+            self._done.set()
+
+    def _feed(self, table: Table, address: int, word: int) -> None:
+        slot = (table, address)
+        if slot in self.slots:
+            self.words[slot] = word
+            if len(self.words) == len(self.slots):
+                self._done.set()
+
+    async def wait(self, timeout: float) -> dict[tuple[Table, int], int | None]:
+        """Words per slot once all are echoed or `timeout` passes (None: none)."""
+        try:
+            try:
+                await asyncio.wait_for(self._done.wait(), timeout)
+            except TimeoutError:
+                pass
+            return {slot: self.words.get(slot) for slot in self.slots}
+        finally:
+            self.close()
+
+    def close(self) -> None:
+        client, self._client = self._client, None
+        if client is not None:
+            client._unwatch(self)
+        self._done.set()
+
+
 class FuturaI3Client:
     """Register words for one Futura, fed by one i3 controller's channels."""
 
@@ -292,6 +336,7 @@ class FuturaI3Client:
         #: When each channel last reported a failed read.
         self._failed_at: dict[str, float] = {}
         self._unsubs: list[Callable[[], None]] = []
+        self._watches: list[EchoWatch] = []
         self._listeners: list[Callable[[], None]] = []
         self._seed_static()
 
@@ -454,7 +499,23 @@ class FuturaI3Client:
             )
         )
 
+    def watch(self, slots: Iterable[tuple[Table, int]]) -> EchoWatch:
+        """Start collecting the controller's echoes of `slots`."""
+        watch = EchoWatch(self, slots)
+        self._watches.append(watch)
+        return watch
+
+    def _unwatch(self, watch: EchoWatch) -> None:
+        if watch in self._watches:
+            self._watches.remove(watch)
+
+    def _echoed(self, table: Table, address: int, word: int) -> None:
+        for watch in list(self._watches):
+            watch._feed(table, address, word)
+
     async def async_close(self) -> None:
+        for watch in list(self._watches):
+            watch.close()
         while self._unsubs:
             self._unsubs.pop()()
         if self._boot_timer is not None:
@@ -640,12 +701,14 @@ class FuturaI3Client:
 
     def _fold(self, ch: Channel, raw: int) -> bool:
         if ch.words == 1:
+            self._echoed(ch.table, ch.address, int(raw) & 0xFFFF)
             return self._store(ch.table, ch.address, int(raw) & 0xFFFF)
         if ch.half >= 0:
             # One word of a pair, already picked out by the controller.
             word = int(raw) & 0xFFFF
             if ch.swapped:
                 word = _swap_bytes(word)
+            self._echoed(ch.table, ch.address + ch.half, word)
             return self._store(ch.table, ch.address + ch.half, word)
 
         value = int(raw) & 0xFFFFFFFF
@@ -662,6 +725,9 @@ class FuturaI3Client:
                     "Controller %s builds 32-bit values as %s", self.controller,
                     self._order,
                 )
+                first, second = split_u32(value, self._order)
+                self._echoed(ch.table, ch.address, first)
+                self._echoed(ch.table, ch.address + 1, second)
                 return self._rederive_u32() or True
         if self._order is None:
             return False
@@ -676,6 +742,8 @@ class FuturaI3Client:
                 )
             return False
         first, second = split_u32(value, self._order)
+        self._echoed(ch.table, ch.address, first)
+        self._echoed(ch.table, ch.address + 1, second)
         moved = self._store(ch.table, ch.address, first)
         return self._store(ch.table, ch.address + 1, second) or moved
 

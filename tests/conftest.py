@@ -138,6 +138,33 @@ class FakeController:
         self.store = dict(store)
         self.channels = channels
         self.order = order
+        #: "echo", "silent", or a callable (channel, number) -> value | None.
+        self.echo: Any = "echo"
+
+    def attach(self, mqtt_mock: Any) -> None:
+        """Answer every command published through `mqtt_mock`."""
+        mqtt_mock.async_publish.side_effect = self._on_publish
+
+    async def _on_publish(
+        self, topic: str, payload: Any, *args: Any, **kwargs: Any
+    ) -> None:
+        prefix = f"/devices/{CLIENT_ID}/commands/{CONTROLLER}/"
+        if self.echo == "silent" or not str(topic).startswith(prefix):
+            return
+        point = str(topic)[len(prefix):].removesuffix("/set")
+        ch = next((c for c in self.channels if c.point == point), None)
+        if ch is None:
+            return
+        number = float(payload)
+        if callable(self.echo):
+            number = self.echo(ch, number)
+            if number is None:
+                return
+        if ch.type == "mb_float":
+            text = f"{number:.2f}"
+        else:
+            text = str(int(number)) if float(number).is_integer() else str(number)
+        async_fire_mqtt_message(self.hass, self.topic(ch), text)
 
     def topic(self, ch: Channel, leaf: str = "value") -> str:
         return f"/devices/{CLIENT_ID}/events/{CONTROLLER}/{ch.point}/{leaf}"
@@ -219,7 +246,9 @@ def config_entry(channels) -> MockConfigEntry:
 
 @pytest.fixture
 async def controller(hass: HomeAssistant, mqtt_mock, golden, channels) -> FakeController:
-    return FakeController(hass, golden_store(golden), channels)
+    fake = FakeController(hass, golden_store(golden), channels)
+    fake.attach(mqtt_mock)
+    return fake
 
 
 @pytest.fixture
