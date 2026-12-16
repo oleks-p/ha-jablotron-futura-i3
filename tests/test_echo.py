@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import pytest
 from homeassistant.core import HomeAssistant
 from pytest_homeassistant_custom_component.common import async_fire_mqtt_message
 
@@ -10,8 +9,6 @@ from custom_components.jablotron_futura_i3.i3_client import join_u32
 from custom_components.jablotron_futura_i3.i3_layout import Channel
 from custom_components.jablotron_futura_i3.registers import Table
 from tests.conftest import (
-    CLIENT_ID,
-    CONTROLLER,
     FakeController,
     full_layout,
     golden_store,

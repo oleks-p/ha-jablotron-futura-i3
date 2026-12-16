@@ -9,11 +9,12 @@ make a write that is echoed, echoed differently, or never echoed.
 from __future__ import annotations
 
 import asyncio
+import json
 from unittest.mock import patch
 
 import pytest
 from homeassistant.core import Context, HomeAssistant
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pytest_homeassistant_custom_component.common import (
     async_capture_events,
     async_fire_mqtt_message,
@@ -149,6 +150,66 @@ async def test_a_silent_controller_gets_nothing_published(
     assert (event.data["old"], event.data["new"], event.data["read_back"]) == (
         6, 2, None)
     assert coordinator.client.words_for(*HOLD0, 1) == [6]
+
+
+@pytest.mark.parametrize(
+    ("service", "data"),
+    [
+        ("unlock_service", {"code": 40729}),            # a secret
+        ("write_register", {"address": 0, "value": 6}),  # a word already held
+    ],
+)
+async def test_a_silent_controller_refuses_even_an_unjudged_write(
+    hass: HomeAssistant, setup_integration, coordinator, events, mqtt_mock,
+    service, data,
+):
+    coordinator.client._last_beat -= coordinator.client.heartbeat_timeout + 60  # noqa: SLF001
+    mqtt_mock.async_publish.reset_mock()
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await hass.services.async_call(DOMAIN, service, data, blocking=True)
+
+    # Nothing was sent, so nothing was refused: not the service code's error.
+    assert not isinstance(raised.value, ServiceValidationError)
+    assert raised.value.translation_key == "write_no_answer"
+    assert "40729" not in str(raised.value.translation_placeholders)
+    mqtt_mock.async_publish.assert_not_called()
+    assert events == []
+
+
+async def test_a_failed_publish_is_no_answer(
+    hass: HomeAssistant, setup_integration, coordinator, events, mqtt_mock
+):
+    lost = HomeAssistantError("MQTT is not connected")
+    mqtt_mock.async_publish.side_effect = lost
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await set_level(hass, 40)
+
+    assert raised.value.translation_key == "write_no_answer"
+    assert raised.value.__cause__ is lost
+    (event,) = events
+    assert event.data["outcome"] == "no_answer"
+    assert (event.data["old"], event.data["new"], event.data["read_back"]) == (
+        6, 2, None)
+    assert coordinator.client.words_for(*HOLD0, 1) == [6]
+    assert hass.states.get(FAN).attributes["preset_mode"] == "auto"
+
+
+async def test_a_failed_publish_of_the_service_code_keeps_its_wording(
+    hass: HomeAssistant, setup_integration, events, mqtt_mock
+):
+    mqtt_mock.async_publish.side_effect = HomeAssistantError("MQTT is not connected")
+
+    with pytest.raises(
+        ServiceValidationError, match="refused the service code.*MQTT is not connected"
+    ) as raised:
+        await hass.services.async_call(
+            DOMAIN, "unlock_service", {"code": 40729}, blocking=True
+        )
+
+    assert "40729" not in str(raised.value)
+    assert events == []
 
 
 async def test_the_setpoint_echo_with_two_decimals_is_applied(
@@ -329,3 +390,31 @@ async def test_diagnostics_hold_the_write_log(
     assert diagnostics["write_log"] == [
         {k: v for k, v in event.data.items() if k != "entry_id"}]
     assert diagnostics["write_log"] == list(coordinator.write_log)
+
+
+async def test_diagnostics_hold_no_secret_value(
+    hass: HomeAssistant, setup_integration, coordinator, events
+):
+    # The fake controller echoes what it is given, so each value reaches the
+    # word cache, the decoded values and the raw words, as a real leak would.
+    secrets = {"user_password": 31907, "password_timeout": 52613}
+    for key, value in secrets.items():
+        await coordinator.async_write(key, value)
+    await hass.services.async_call(
+        DOMAIN, "unlock_service", {"code": 40729}, blocking=True
+    )
+    await settle(hass)
+    assert coordinator.client.words_for(Table.HOLDING, 900, 1) == [40729]
+    assert coordinator.data.get("password_timeout") == 52613
+
+    diagnostics = await async_get_config_entry_diagnostics(hass, setup_integration)
+
+    assert events == []
+    assert diagnostics["write_log"] == []
+    for key in ("access_code", "user_password", "password_timeout"):
+        assert diagnostics["values"][key] == "**REDACTED**"
+    for address in (900, 920, 922):
+        assert diagnostics["raw_registers"][f"holding:{address}"] == ["**REDACTED**"]
+    where = json.dumps(diagnostics, default=str)
+    for value in (*secrets.values(), 40729):
+        assert str(value) not in where

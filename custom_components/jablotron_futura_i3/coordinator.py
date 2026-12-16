@@ -515,23 +515,27 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
 
         Whatever happens to the others, one event per register fires before
         this raises, so a schedule or a scene that nobody is watching is heard
-        as well as a person tapping a control.
+        as well as a person tapping a control. A write that does not go out --
+        the controller is silent, or the command could not be published --
+        always raises, judged registers or not.
         """
         failure: Exception | None = None
         # One sequence at a time: a second write to the same register must not
         # be armed, sent or judged while this one waits for its echo.
         async with self._write_lock:
-            judged: list[tuple[_WriteItem, list[int]]] = []
-            for item in items:
-                if item.secret:
-                    continue
-                old = self.client.words_for(Table.HOLDING, item.address, len(item.words))
-                if old is None or old == item.words:
-                    continue
-                judged.append((item, old))
+            held = [
+                self.client.words_for(Table.HOLDING, item.address, len(item.words))
+                for item in items
+            ]
+            judged: list[tuple[_WriteItem, list[int]]] = [
+                (item, old)
+                for item, old in zip(items, held, strict=True)
+                if not item.secret and old is not None and old != item.words
+            ]
 
             echoes: dict[tuple[Table, int], int | None] = {}
-            if self.client.problem() is None:
+            offline = self.client.problem() is not None
+            if not offline:
                 # Armed before the command goes out: the echo can come back
                 # before the publish call has even returned.
                 watch = self.client.watch(
@@ -559,8 +563,8 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
                 self.write_log.append(record)
                 self._fire_written(record, context)
 
-        if failure is not None:
-            raise failure
+        if offline or failure is not None:
+            raise self._not_sent_error(items, held, records) from failure
         for record in records:
             if record["outcome"] != "applied":
                 raise self._write_error(record)
@@ -627,6 +631,35 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         except Exception:  # noqa: BLE001 - the caller's error matters more
             _LOGGER.warning("Could not report the write of %s", record["key"],
                             exc_info=True)
+
+    @classmethod
+    def _not_sent_error(
+        cls,
+        items: list[_WriteItem],
+        held: list[list[int] | None],
+        records: list[dict[str, Any]],
+    ) -> HomeAssistantError:
+        """No answer, for a write that did not go out, judged or not.
+
+        Named after the first register left without an echo, or else the
+        first register of the write, whose code, if it is one, stays hidden.
+        """
+        for record in records:
+            if record["outcome"] == "no_answer":
+                return cls._write_error(record)
+        item, old = items[0], held[0]
+        if item.secret:
+            expected = actual = "***"
+        else:
+            expected = str(item.decode(item.words))
+            actual = "?" if old is None else str(item.decode(old))
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="write_no_answer",
+            translation_placeholders={
+                "key": item.key, "expected": expected, "actual": actual,
+            },
+        )
 
     @staticmethod
     def _write_error(record: dict[str, Any]) -> HomeAssistantError:

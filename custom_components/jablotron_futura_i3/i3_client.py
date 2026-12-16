@@ -43,6 +43,7 @@ Three properties of the controller shape everything here:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import math
 import time
@@ -243,10 +244,8 @@ class EchoWatch:
     async def wait(self, timeout: float) -> dict[tuple[Table, int], int | None]:
         """Words per slot once all are echoed or `timeout` passes (None: none)."""
         try:
-            try:
+            with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._done.wait(), timeout)
-            except TimeoutError:
-                pass
             return {slot: self.words.get(slot) for slot in self.slots}
         finally:
             self.close()

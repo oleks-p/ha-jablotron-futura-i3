@@ -11,16 +11,40 @@ from homeassistant.core import HomeAssistant
 from .const import CONF_CHANNELS, CONF_MAC, CONF_SEED, CONF_SERIAL, DOMAIN
 from .coordinator import FuturaCoordinator
 from .i3_client import SERIAL_ADDRESS
-from .registers import Table
+from .registers import REGISTERS, Table
 
-TO_REDACT = {
-    CONF_SERIAL,
-    CONF_MAC,
-    "mac_address",
-    "serial_number",
-    "user_password",
-    "access_code",
-}
+#: Driven by the register map's `secret` flag, so a new code register cannot be
+#: forgotten here.
+SECRET_KEYS = {reg.key for reg in REGISTERS if reg.secret}
+
+TO_REDACT = {CONF_SERIAL, CONF_MAC, "mac_address", "serial_number"} | SECRET_KEYS
+
+#: The words of the serial number and the MAC, left out like the values.
+_IDENTITY_RAW = ("input:1", "input:3")
+
+
+def _redacted_raw(raw: dict[str, list[int]]) -> dict[str, list]:
+    """Raw words by register, with the words of secret registers masked.
+
+    The decoded `values` are redacted by key, but a register's raw words carry
+    the same number, and the controller echoes whatever a code register holds.
+    """
+    secret_at = {
+        (reg.table.value, reg.address + i)
+        for reg in REGISTERS
+        if reg.secret
+        for i in range(reg.words)
+    }
+    out: dict[str, list] = {}
+    for key, words in sorted(raw.items()):
+        if key in _IDENTITY_RAW:
+            continue
+        table, _, start = key.partition(":")
+        out[key] = [
+            "**REDACTED**" if (table, int(start) + i) in secret_at else word
+            for i, word in enumerate(words)
+        ]
+    return out
 
 
 async def async_get_config_entry_diagnostics(
@@ -74,9 +98,5 @@ async def async_get_config_entry_diagnostics(
         # Codes are never reported, so the log is safe to share.
         "write_log": list(coordinator.write_log),
         # Raw words reproduce a decoding problem without access to the unit.
-        "raw_registers": {
-            key: words
-            for key, words in sorted(data.raw.items())
-            if key not in ("input:1", "input:3")
-        },
+        "raw_registers": _redacted_raw(data.raw),
     }
