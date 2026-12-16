@@ -47,7 +47,7 @@ import contextlib
 import logging
 import math
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -218,36 +218,49 @@ def format_number(value: float) -> str:
     return f"{number:.6f}".rstrip("0").rstrip(".")
 
 
-class EchoWatch:
-    """The words the controller echoed for a set of register slots.
+Slot = tuple[Table, int]
 
-    The controller publishes a channel's value when it changes, and answers a
-    command with the value it now holds. A watch armed before the command goes
-    out keeps whatever arrives, even a word equal to the one already cached.
+
+class EchoWatch:
+    """The words the controller publishes for a set of register slots.
+
+    The controller publishes a channel only when its value changes, so only a
+    write that changes a register is owed an echo. And not everything that
+    arrives is the echo: a running countdown changes on every read, so the
+    controller republishes it every period, and that routine count can land
+    in the second before the controller acts on the command. A watch armed
+    before the command goes out keeps the last word of each slot, even one
+    equal to the word already cached; `wait` is told which words end it.
     """
 
-    def __init__(
-        self, client: FuturaI3Client, slots: Iterable[tuple[Table, int]]
-    ) -> None:
+    def __init__(self, client: FuturaI3Client, slots: Iterable[Slot]) -> None:
         self._client: FuturaI3Client | None = client
-        self.slots: frozenset[tuple[Table, int]] = frozenset(slots)
-        self.words: dict[tuple[Table, int], int] = {}
+        self.slots: frozenset[Slot] = frozenset(slots)
+        #: The last word each slot published since the watch was armed.
+        self.words: dict[Slot, int] = {}
+        self._until: Callable[[Mapping[Slot, int]], bool] | None = None
         self._done = asyncio.Event()
-        if not self.slots:
-            self._done.set()
 
     def _feed(self, table: Table, address: int, word: int) -> None:
         slot = (table, address)
         if slot in self.slots:
             self.words[slot] = word
-            if len(self.words) == len(self.slots):
+            if self._until is not None and self._until(self.words):
                 self._done.set()
 
-    async def wait(self, timeout: float) -> dict[tuple[Table, int], int | None]:
-        """Words per slot once all are echoed or `timeout` passes (None: none)."""
+    async def wait(
+        self, timeout: float, until: Callable[[Mapping[Slot, int]], bool]
+    ) -> dict[Slot, int | None]:
+        """The last word per slot (None: none came), once `until` holds or at `timeout`.
+
+        `until` is asked with the words seen so far, now and on every word
+        that arrives; nothing else ends the wait early.
+        """
+        self._until = until
         try:
-            with contextlib.suppress(TimeoutError):
-                await asyncio.wait_for(self._done.wait(), timeout)
+            if not until(self.words):
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(self._done.wait(), timeout)
             return {slot: self.words.get(slot) for slot in self.slots}
         finally:
             self.close()
@@ -429,6 +442,16 @@ class FuturaI3Client:
                 return None
             out.append(word)
         return out
+
+    def held_words(self, table: Table, address: int, count: int) -> list[int] | None:
+        """The words held for one register, failed channel or not.
+
+        None only if a word was never seen. A write is judged against these:
+        a channel whose last read failed still holds the register's last
+        known value, and the write to it is owed an echo like any other.
+        """
+        words = [self._words.get((table, address + offset)) for offset in range(count)]
+        return None if None in words else [word for word in words if word is not None]
 
     async def read(self, table: str, address: int, count: int) -> list[int]:
         """Modbus-client compatible read, served from the word cache."""
@@ -803,6 +826,28 @@ class FuturaI3Client:
     def can_write(self, address: int) -> bool:
         return address in self._writers
 
+    def unsendable(self, address: int, count: int) -> str | None:
+        """Why `count` consecutive registers from `address` cannot be written.
+
+        None when they can. Asked before anything is sent, so a write that
+        cannot go out in full sends none of it.
+        """
+        index = 0
+        while index < count:
+            current = address + index
+            ch = self._writers.get(current)
+            if ch is None:
+                return f"no i3 channel writes holding {current}"
+            if ch.words == 1:
+                index += 1
+                continue
+            if index + 1 >= count:
+                return f"holding {current} is 32-bit"
+            if self._order is None:
+                return "the controller's 32-bit word order is not known yet"
+            index += 2
+        return None
+
     def hold(self, words: dict[tuple[Table, int], int]) -> bool:
         """Hold these words after a write: its echo, or what it replaced.
 
@@ -815,9 +860,9 @@ class FuturaI3Client:
         return moved
 
     async def write_single(self, address: int, value: int) -> None:
-        ch = self._writers.get(address)
-        if ch is None or ch.words != 1:
-            raise FuturaModbusError(f"no i3 channel writes holding {address}")
+        if (reason := self.unsendable(address, 1)) is not None:
+            raise FuturaModbusError(reason)
+        ch = self._writers[address]
         word = int(value) & 0xFFFF
         await self._publish(ch, word * ch.multiplier if ch.multiplier != 1 else word)
         self._store(Table.HOLDING, address, word)
@@ -827,21 +872,16 @@ class FuturaI3Client:
 
         The i3 has no multi-register write that spans channels, so a run of
         timers is written as one command per register, and a u32 as one command
-        to its mb_u32 channel.
+        to its mb_u32 channel. Nothing is sent unless all of it can be.
         """
+        if (reason := self.unsendable(address, len(words))) is not None:
+            raise FuturaModbusError(reason)
         index = 0
         while index < len(words):
             current = address + index
-            ch = self._writers.get(current)
-            if ch is None:
-                raise FuturaModbusError(f"no i3 channel writes holding {current}")
+            ch = self._writers[current]
             if ch.words == 2:
-                if index + 1 >= len(words):
-                    raise FuturaModbusError(f"holding {current} is 32-bit")
-                if self._order is None:
-                    raise FuturaModbusError(
-                        "the controller's 32-bit word order is not known yet"
-                    )
+                assert self._order is not None
                 first, second = words[index] & 0xFFFF, words[index + 1] & 0xFFFF
                 await self._publish(ch, join_u32(first, second, self._order))
                 self._u32_values[ch.point] = join_u32(first, second, self._order)

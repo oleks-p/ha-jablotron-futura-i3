@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -13,10 +14,11 @@ from homeassistant.components.sensor import (
 )
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import EntityCategory
-from homeassistant.core import HomeAssistant
+from homeassistant.core import CALLBACK_TYPE, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.event import async_call_later
 
-from .const import DOMAIN
+from .const import DOMAIN, LIVENESS_INTERVAL
 from .coordinator import FuturaCoordinator
 from .entity import FuturaEntity, add_present_entities
 from .registers import REGISTERS, Kind, Reg, is_external_reading
@@ -288,7 +290,17 @@ class FuturaLastReadSensor(FuturaEntity, SensorEntity):
     The entities keep their last values when the unit stops answering, so
     nothing else shows whether it still does; whatever wants to know whether it
     has answered since an event compares against this.
+
+    The client's time is exact and moves with every value the controller
+    publishes, which can be every second. Each state is a row in the recorder,
+    so the state moves at most once per LIVENESS_INTERVAL, to the latest time
+    then: never more than that interval behind. The first time after a start
+    shows at once.
     """
+
+    _shown: datetime | None = None
+    #: Ends the interval since the state last moved; None outside one.
+    _interval: CALLBACK_TYPE | None = None
 
     @property
     def available(self) -> bool:
@@ -298,8 +310,35 @@ class FuturaLastReadSensor(FuturaEntity, SensorEntity):
         return True
 
     @property
-    def native_value(self) -> Any:
-        return self.coordinator.client.last_read
+    def native_value(self) -> datetime | None:
+        return self._shown
+
+    async def async_added_to_hass(self) -> None:
+        self._shown = self.coordinator.client.last_read
+        self.async_on_remove(self._end_interval)
+        await super().async_added_to_hass()
+
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        if self._interval is None:
+            self._show()
+
+    @callback
+    def _show(self, _now: Any = None) -> None:
+        """Show the latest time, if it moved, and hold the state for an interval."""
+        self._interval = None
+        latest = self.coordinator.client.last_read
+        if latest is None or latest == self._shown:
+            return
+        self._shown = latest
+        self.async_write_ha_state()
+        self._interval = async_call_later(self.hass, LIVENESS_INTERVAL, self._show)
+
+    @callback
+    def _end_interval(self) -> None:
+        if self._interval is not None:
+            self._interval()
+            self._interval = None
 
 
 class FuturaSlotCountSensor(FuturaEntity, SensorEntity):

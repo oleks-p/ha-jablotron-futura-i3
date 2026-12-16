@@ -58,8 +58,9 @@ Futura  ──Modbus──  i3 controller  ──MQTT──  Home Assistant
 - **Liveness** comes from the controller's uptime heartbeat (about once a
   minute). A silent controller, or one whose every read of the unit fails, takes
   the entities unavailable. A single failed read leaves only that value unknown.
-- **Writes** go to the channel's `set` topic and show at once; the controller's
-  echo confirms them about a second later.
+- **Writes** go to the channel's `set` topic and show at once. The controller
+  publishes the register again once its value has changed, about a second
+  later, and that echo confirms the write (see [Events](#events)).
 
 ## Setting up
 
@@ -143,18 +144,46 @@ reaches the caller, so an automation can hear a command the unit did not take,
 whether a person or a schedule sent it. Fields: `entry_id`, `at` (UTC, ISO),
 `key` (the register's key, or `holding_<address>` for one the map does not
 model), `table`, `address`, `old` (the value held before the write), `new` (the
-value written), `read_back` (the controller's echo, `null` if none came),
+value written), `read_back` (the last value the controller published for the
+register during the wait, `null` if none came),
 `applied` (true only for `applied`) and `outcome`:
 
 | `outcome` | When |
 |---|---|
-| `applied` | the controller's echo is the value written |
-| `not_applied` | an echo came, but it is not the value written |
-| `no_answer` | no echo came within the wait |
+| `applied` | the controller published the value written |
+| `not_applied` | at the deadline, the last value the controller published for the register is not the value written |
+| `no_answer` | the controller published nothing for the register within the wait, or nothing was sent because it is silent or cannot read the unit |
 
-A write is judged by the controller's echo, because the controller publishes a
-channel when its value changes and answers a command with the value it then
-holds. Some writes are sent and **not reported**, because there is nothing to
+A write is judged by the controller's echo. The controller publishes a channel
+**only when its value changes**: it does not answer a command as such. So:
+
+- **A write that changes nothing is sent, and neither waited for nor
+  reported.** A value equal to the one held produces no echo to wait for. It
+  is still sent, as the held word may be stale.
+- **Only a matching echo ends the wait early.** The wait, up to 10 seconds,
+  ends as soon as every register the write changes has published the value
+  written (a countdown timer may read up to 5 s lower, as it starts counting
+  at once). Anything else that arrives first is not taken for the answer: a
+  running timer changes on every read, so the controller republishes it every
+  period, and that routine count can land in the second before the controller
+  acts on the command. Otherwise each register is judged at the deadline on
+  the last value it published — `not_applied` — or `no_answer` if it
+  published none. A write the unit does not take is therefore reported after
+  10 seconds, not one.
+- **A failed channel is still judged.** A register whose channel last failed
+  to read keeps its last known value, and a write to it is owed an echo like
+  any other. When the controller cannot read the unit at all, nothing is sent
+  and every register the write would change reports `no_answer`.
+- **A write that cannot be sent is refused up front.** If no channel writes
+  the register, or it is a 32-bit register while the controller's word order
+  is not yet known, the caller gets an error saying so, nothing is sent and no
+  event fires: the configuration is wrong, not the unit.
+- **A cancelled write is still reported.** If the caller is cancelled while
+  the write waits (a script stopped, say), each register is judged on what
+  had arrived by then, its event fires and its value is put back as below,
+  and only then does the cancellation go on.
+
+Some writes are sent and **not reported** at all, because there is nothing to
 judge them by:
 
 - **The service code.** Its register reads back a lock state, not what was
@@ -162,26 +191,28 @@ judge them by:
   diagnostics.
 - **A register whose value was never published.** Without a word held, there is
   nothing to compare the echo with.
-- **A write that changes nothing.** The controller publishes only on change, so
-  a value equal to the one held produces no echo to wait for. It is still sent,
-  as the held word may be stale.
 
-A write that does not go out at all, because the controller is silent or the
-command could not be published, sends nothing and raises an error to the caller,
-after reporting `no_answer` for the registers it could have judged. When a
-write is not applied or gets no answer, the entity goes back to the word the
-controller held, rather than showing a change the unit never made. One write
-runs at a time, so two writes to one register cannot take each other's echo for
-their own. The diagnostics carry the last 20 writes in the same form.
+A write that does not go out, because the controller is silent or cannot read
+the unit, or the command could not be published, raises an error to the caller
+after reporting `no_answer` for the registers it could have judged; a failed
+publish is also logged with its traceback. When a write is not applied or gets
+no answer, the entity goes back to what the controller holds — the last value
+it published for the register, or else the value before the write — rather
+than showing a change the unit never made. One write runs at a time, so two
+writes to one register cannot take each other's echo for their own. The
+diagnostics carry the last 20 writes in the same form.
 
 The diagnostic sensor **Last successful read**
 (`sensor.jablotron_futura_last_successful_read`) holds the time the controller
 last gave a reading of the unit: any published value that was not a boot
 placeholder, or a channel reporting a good read. The entities keep their last
 values when the unit stops answering, so this is what shows whether it has
-answered since an event. It stays available while the controller is silent,
-showing the last time it answered, and is unknown after a Home Assistant restart
-until the first value arrives.
+answered since an event. The unit publishes up to about once a second, so the
+state moves at most once every 30 seconds, to the latest time then: it is never
+more than 30 seconds behind, and the recorder keeps a row per 30 seconds rather
+than one a second. It stays available while the controller is silent, showing
+the last time it answered, and is unknown after a Home Assistant restart until
+the first value arrives, which shows at once.
 
 ## Options
 

@@ -94,8 +94,9 @@ async def test_an_echoed_write_is_applied(
 
 
 async def test_a_different_echo_is_not_applied_and_raises(
-    hass: HomeAssistant, setup_integration, controller, events
+    hass: HomeAssistant, setup_integration, controller, events, short_timeout
 ):
+    # Only a matching echo ends the wait early: this one is judged at the deadline.
     controller.echo = lambda _ch, _number: 3
     with pytest.raises(HomeAssistantError) as raised:
         await set_level(hass, 40)
@@ -251,7 +252,8 @@ async def test_the_setpoint_echo_with_two_decimals_is_applied(
 
 
 async def test_a_countdown_echo_a_little_lower_is_applied(
-    hass: HomeAssistant, setup_integration, controller, coordinator, events
+    hass: HomeAssistant, setup_integration, controller, coordinator, events,
+    short_timeout,
 ):
     lower = {"by": 3}
     controller.echo = lambda _ch, number: number - lower["by"]
@@ -344,6 +346,262 @@ async def test_two_quick_writes_to_one_register_are_both_applied(
         (6, 2, 2, "applied"),
         (2, 3, 3, "applied"),
     ]
+
+
+def running(controller: FakeController, **timers: int) -> None:
+    """Start function timers on the fake unit: boost=600 and the like."""
+    for name, seconds in timers.items():
+        address = 1 + ("boost", "circulation", "overpressure", "night",
+                       "party").index(name)
+        controller.set_word(Table.HOLDING, address, seconds)
+
+
+def only_at(*addresses: int):
+    """An echo for the holding registers at `addresses`, none for the rest."""
+    def echo(ch: Channel, number: float):
+        return number if ch.address in addresses else None
+
+    return echo
+
+
+async def test_a_write_while_the_controller_cannot_read_the_unit_reports_no_answer(
+    hass: HomeAssistant, setup_integration, controller, coordinator, events,
+    mqtt_mock,
+):
+    running(controller, boost=600, night=1200)
+    await settle(hass)
+    for ch in controller.channels:
+        async_fire_mqtt_message(hass, controller.topic(ch, "available"), "0")
+    await hass.async_block_till_done()
+    assert "cannot read the unit" in coordinator.client.problem()
+    mqtt_mock.async_publish.reset_mock()
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await coordinator.async_stop_all_functions()
+
+    assert raised.value.translation_key == "write_no_answer"
+    mqtt_mock.async_publish.assert_not_called()
+    # Every register with a word held is judged, failed channel or not.
+    assert [(e.data["key"], e.data["old"], e.data["read_back"], e.data["outcome"])
+            for e in events] == [
+        ("boost_timer", 600, None, "no_answer"),
+        ("night_timer", 1200, None, "no_answer"),
+    ]
+    assert coordinator.client.held_words(Table.HOLDING, 1, 5) == [600, 0, 0, 1200, 0]
+
+
+async def test_a_write_to_a_failed_channel_with_a_silent_unit_reports_no_answer(
+    hass: HomeAssistant, setup_integration, controller, coordinator, events,
+    mqtt_mock, short_timeout,
+):
+    ch = controller.channel_at(*HOLD0)
+    async_fire_mqtt_message(hass, controller.topic(ch, "available"), "0")
+    await hass.async_block_till_done()
+    assert coordinator.client.problem() is None
+    controller.echo = "silent"
+    mqtt_mock.async_publish.reset_mock()
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await coordinator.async_write("ventilation", 2)
+
+    assert mqtt_mock.async_publish.call_args.args[:2] == (cmd(ch.point), "2")
+    assert raised.value.translation_key == "write_no_answer"
+    (event,) = events
+    assert (event.data["old"], event.data["new"], event.data["read_back"],
+            event.data["outcome"]) == (6, 2, None, "no_answer")
+    assert coordinator.client.held_words(*HOLD0, 1) == [6]
+
+
+async def test_a_routine_timer_publish_before_the_echo_is_not_the_echo(
+    hass: HomeAssistant, setup_integration, controller, coordinator, events
+):
+    """A running timer is republished every period; that is not the answer."""
+    running(controller, boost=600)
+    await settle(hass)
+
+    def echo(ch: Channel, number: float):
+        # The count published in the second before the controller acts...
+        async_fire_mqtt_message(hass, controller.topic(ch), "593")
+        # ...and then the echo of the command.
+        hass.loop.call_later(
+            0.01, async_fire_mqtt_message, hass, controller.topic(ch),
+            str(int(number)),
+        )
+
+    controller.echo = echo
+    await coordinator.async_write("boost_timer", 0)
+
+    (event,) = events
+    assert (event.data["old"], event.data["new"], event.data["read_back"],
+            event.data["outcome"]) == (600, 0, 0, "applied")
+    assert coordinator.client.held_words(Table.HOLDING, 1, 1) == [0]
+
+
+async def test_stop_all_judges_each_timer_on_its_own_echo(
+    hass: HomeAssistant, setup_integration, controller, coordinator, events,
+    short_timeout,
+):
+    running(controller, boost=600, night=1200)
+    await settle(hass)
+    controller.echo = only_at(1)  # boost answers, night never does
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await coordinator.async_stop_all_functions()
+
+    assert raised.value.translation_key == "write_no_answer"
+    assert raised.value.translation_placeholders["key"] == "night_timer"
+    assert [(e.data["key"], e.data["read_back"], e.data["outcome"])
+            for e in events] == [
+        ("boost_timer", 0, "applied"),
+        ("night_timer", None, "no_answer"),
+    ]
+    assert coordinator.client.held_words(Table.HOLDING, 1, 5) == [0, 0, 0, 1200, 0]
+
+
+async def test_a_true_not_applied_is_judged_at_the_deadline(
+    hass: HomeAssistant, setup_integration, controller, coordinator, events
+):
+    def echo(ch: Channel, _number: float):
+        # Two values, neither the one written: the last one is the judgment.
+        hass.loop.call_later(
+            0.02, async_fire_mqtt_message, hass, controller.topic(ch), "4"
+        )
+        return 3
+
+    controller.echo = echo
+    deadline = 0.3
+    started = hass.loop.time()
+    with (
+        patch("custom_components.jablotron_futura_i3.coordinator.ECHO_TIMEOUT",
+              deadline),
+        pytest.raises(HomeAssistantError) as raised,
+    ):
+        await coordinator.async_write("ventilation", 2)
+
+    assert hass.loop.time() - started >= deadline
+    assert raised.value.translation_key == "write_not_applied"
+    (event,) = events
+    assert (event.data["read_back"], event.data["outcome"]) == (4, "not_applied")
+    assert coordinator.client.held_words(*HOLD0, 1) == [4]
+
+
+async def test_a_partly_echoed_away_period_keeps_what_was_not_echoed(
+    hass: HomeAssistant, setup_integration, controller, coordinator, events,
+    short_timeout,
+):
+    held = coordinator.client.held_words(Table.HOLDING, 6, 4)
+    controller.echo = only_at(6)  # the begin is echoed, the end is not
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await coordinator.async_write_away(1000, 2000)
+
+    assert raised.value.translation_placeholders["key"] == "away_end"
+    assert [(e.data["key"], e.data["new"], e.data["read_back"], e.data["outcome"])
+            for e in events] == [
+        ("away_begin", 1000, 1000, "applied"),
+        ("away_end", 2000, None, "no_answer"),
+    ]
+    assert coordinator.client.held_words(Table.HOLDING, 6, 4) == [
+        1000, 0, *held[2:]]
+
+
+async def test_a_cancelled_write_still_reports_what_it_saw(
+    hass: HomeAssistant, setup_integration, controller, coordinator, events
+):
+    running(controller, boost=600, night=1200)
+    await settle(hass)
+    controller.echo = only_at(1)  # boost answers, night has not yet
+
+    task = asyncio.create_task(coordinator.async_stop_all_functions())
+    await asyncio.sleep(0.05)
+    assert not task.done()  # waiting for night's echo
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert [(e.data["key"], e.data["read_back"], e.data["outcome"])
+            for e in events] == [
+        ("boost_timer", 0, "applied"),
+        ("night_timer", None, "no_answer"),
+    ]
+    assert coordinator.client.held_words(Table.HOLDING, 1, 5) == [0, 0, 0, 1200, 0]
+    assert coordinator.client._watches == []  # noqa: SLF001
+
+
+async def test_a_write_no_channel_can_send_is_refused_up_front(
+    hass: HomeAssistant, setup_integration, coordinator, events, mqtt_mock
+):
+    mqtt_mock.async_publish.reset_mock()
+
+    with pytest.raises(ServiceValidationError, match="no i3 channel writes holding 1000"):
+        await hass.services.async_call(
+            DOMAIN, "write_register", {"address": 1000, "value": 1}, blocking=True
+        )
+
+    mqtt_mock.async_publish.assert_not_called()
+    assert events == []
+    assert list(coordinator.write_log) == []
+
+
+async def test_the_service_code_with_no_channel_is_refused_not_blamed_on_the_unit(
+    hass: HomeAssistant, mqtt_mock, golden, events
+):
+    """The usual layout: the service registers have no channel."""
+    channels = [ch for ch in full_layout()
+                if not (ch.table is Table.HOLDING and ch.address == 900)]
+    entry = make_entry(channels)
+    entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(entry.entry_id)
+    fake = FakeController(hass, golden_store(golden), channels)
+    fake.attach(mqtt_mock)
+    fake.heartbeat()
+    fake.publish_all()
+    await settle(hass)
+    mqtt_mock.async_publish.reset_mock()
+
+    with pytest.raises(ServiceValidationError) as raised:
+        await hass.services.async_call(
+            DOMAIN, "unlock_service", {"code": 40729}, blocking=True
+        )
+
+    assert str(raised.value) == (
+        "Cannot write access_code: no i3 channel writes holding 900")
+    mqtt_mock.async_publish.assert_not_called()
+    assert events == []
+
+
+async def test_a_32_bit_write_before_the_word_order_is_known_is_refused_up_front(
+    hass: HomeAssistant, config_entry, controller, events, mqtt_mock
+):
+    config_entry.add_to_hass(hass)
+    assert await hass.config_entries.async_setup(config_entry.entry_id)
+    controller.heartbeat()
+    await settle(hass)
+    coordinator = hass.data[DOMAIN][config_entry.entry_id]
+    assert coordinator.client.word_order is None
+    mqtt_mock.async_publish.reset_mock()
+
+    with pytest.raises(ServiceValidationError, match="word order is not known"):
+        await coordinator.async_write_away(1000, 2000)
+
+    mqtt_mock.async_publish.assert_not_called()
+    assert events == []
+
+
+async def test_a_failed_send_is_logged_with_its_traceback(
+    hass: HomeAssistant, setup_integration, events, mqtt_mock, caplog
+):
+    lost = HomeAssistantError("MQTT is not connected")
+    mqtt_mock.async_publish.side_effect = lost
+
+    with pytest.raises(HomeAssistantError) as raised:
+        await set_level(hass, 40)
+
+    assert raised.value.translation_key == "write_no_answer"
+    (record,) = [r for r in caplog.records
+                 if r.name.endswith("coordinator") and r.exc_info]
+    assert record.exc_info[1] is lost
+    assert "ventilation" in record.getMessage()
 
 
 async def test_the_service_code_is_sent_and_not_reported(

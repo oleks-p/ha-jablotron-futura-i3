@@ -429,7 +429,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
             )
         except HomeAssistantError as err:
             if err.__cause__ is None:
-                # The controller is silent: nothing was sent, nothing refused.
+                # Nothing was sent, so nothing was refused: the controller is
+                # silent, or no channel can carry the code.
                 raise
             raise ServiceValidationError(
                 "The unit refused the service code; registers at 900 and above "

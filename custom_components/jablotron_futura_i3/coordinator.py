@@ -9,9 +9,10 @@ the Modbus integration uses, so every entity reads the same.
 A periodic refresh remains, but it reads nothing. It re-checks the controller's
 heartbeat so a silent controller does take the entities unavailable.
 
-A write is a command to the controller, which answers by publishing the
-register's new value. Each write waits for that echo and is judged by it, then
-reported on the event bus, as the Modbus integration reports its read-backs.
+A write is a command to the controller, which publishes a channel when its
+value changes. So each write that changes a register waits for the controller
+to publish what was written, is judged by what it publishes, and is reported on
+the event bus, as the Modbus integration reports its read-backs.
 """
 
 from __future__ import annotations
@@ -20,13 +21,13 @@ import asyncio
 import datetime as dt
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
 from homeassistant.core import CALLBACK_TYPE, Context, HomeAssistant, callback
-from homeassistant.exceptions import HomeAssistantError
+from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.storage import Store
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -45,7 +46,7 @@ from .const import (
     STORE_SAVE_DELAY,
     STORE_VERSION,
 )
-from .i3_client import FuturaI3Client
+from .i3_client import FuturaI3Client, Slot
 from .registers import (
     BY_KEY,
     CONFIG_BITS,
@@ -157,8 +158,13 @@ class _WriteItem:
     reg: Reg | None
 
     @property
-    def slots(self) -> list[tuple[Table, int]]:
+    def slots(self) -> list[Slot]:
         return [(Table.HOLDING, self.address + i) for i in range(len(self.words))]
+
+    def got(self, echoes: Mapping[Slot, int | None]) -> list[int] | None:
+        """This register's words among `echoes`, or None if any is missing."""
+        words = [echoes.get(slot) for slot in self.slots]
+        return None if None in words else [word for word in words if word is not None]
 
     @property
     def secret(self) -> bool:
@@ -497,6 +503,32 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         if self.client.problem() is None:
             self.async_set_updated_data(self._build())
 
+    async def _write(
+        self, items: list[_WriteItem], context: Context | None = None
+    ) -> None:
+        """Write a run of consecutive holding registers, and report it.
+
+        A write the client cannot send in full -- no channel writes one of the
+        registers, or one is 32-bit while the controller's word order is not
+        known -- is refused here: nothing is sent, nothing is reported, and the
+        caller is told why. It is the configuration that is wrong, not the unit.
+        """
+        address = items[0].address
+        words: list[int] = []
+        for item in items:
+            if item.address != address + len(words):
+                raise ValueError("a write is one run of consecutive registers")
+            words += item.words
+        reason = self.client.unsendable(address, len(words))
+        if reason is not None:
+            keys = ", ".join(item.key for item in items)
+            raise ServiceValidationError(f"Cannot write {keys}: {reason}")
+
+        async def send() -> None:
+            await self.client.write_multiple(address, words)
+
+        await self._reported_write(items, send, context)
+
     async def _reported_write(
         self,
         items: list[_WriteItem],
@@ -505,26 +537,37 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
     ) -> None:
         """Send one write, wait for the controller's echo, report each register.
 
-        `items` are the holding registers `send` writes. A register is judged
-        by its echo: the controller publishes a channel when its value changes,
-        and answers a command with the value it then holds. So a register whose
+        `items` are the holding registers `send` writes. The controller
+        publishes a channel only when its value changes, so a register whose
         word is already held owes no echo: it is sent -- the held word may be
         stale -- and neither waited for nor reported. Nor is a code, whose
         register reads back a lock state, or a register never published, with
-        no word to compare the echo with.
+        no word to compare the echo with. Every other register is judged, even
+        one whose channel last failed to read: the word it holds is still the
+        last the unit gave.
 
-        Whatever happens to the others, one event per register fires before
-        this raises, so a schedule or a scene that nobody is watching is heard
-        as well as a person tapping a control. A write that does not go out --
-        the controller is silent, or the command could not be published --
-        always raises, judged registers or not.
+        Only a matching echo ends the wait early: once every judged register's
+        latest word is what was written. A running countdown is republished
+        every period, and its routine count can arrive just before the
+        controller acts on the command, so a word that does not match is not
+        taken for the answer. Otherwise the wait runs to ECHO_TIMEOUT, and each
+        register is judged on the last word it published, or as no answer if
+        it published none.
+
+        Whatever happens to the others, one event per judged register fires
+        before this raises, so a schedule or a scene that nobody is watching
+        is heard as well as a person tapping a control. That holds for a
+        cancelled write too: it is judged on what had arrived by then, and the
+        cancellation goes on. A write that does not go out -- the controller is
+        silent or cannot read the unit, or the command could not be published
+        -- always raises, judged registers or not.
         """
         failure: Exception | None = None
         # One sequence at a time: a second write to the same register must not
         # be armed, sent or judged while this one waits for its echo.
         async with self._write_lock:
             held = [
-                self.client.words_for(Table.HOLDING, item.address, len(item.words))
+                self.client.held_words(Table.HOLDING, item.address, len(item.words))
                 for item in items
             ]
             judged: list[tuple[_WriteItem, list[int]]] = [
@@ -533,7 +576,13 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
                 if not item.secret and old is not None and old != item.words
             ]
 
-            echoes: dict[tuple[Table, int], int | None] = {}
+            def answered(words: Mapping[Slot, int]) -> bool:
+                return all(
+                    (got := item.got(words)) is not None and item.matches(got)
+                    for item, _ in judged
+                )
+
+            echoes: Mapping[Slot, int | None] = {}
             offline = self.client.problem() is not None
             if not offline:
                 # Armed before the command goes out: the echo can come back
@@ -542,26 +591,28 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
                     slot for item, _ in judged for slot in item.slots
                 )
                 try:
-                    await send()
-                except BaseException as err:
+                    try:
+                        await send()
+                    except Exception as err:
+                        # Part of a run of commands may have gone out, and been
+                        # answered, before the one that failed.
+                        failure = err
+                        _LOGGER.warning(
+                            "The write of %s could not be sent",
+                            ", ".join(item.key for item in items), exc_info=True,
+                        )
+                    else:
+                        self._after_write()
+                        await watch.wait(ECHO_TIMEOUT, answered)
+                except asyncio.CancelledError:
                     watch.close()
-                    if not isinstance(err, Exception):
-                        raise
-                    # Part of a run of commands may have gone out, and been
-                    # answered, before the one that failed.
-                    failure = err
-                    echoes = dict(watch.words)
-                else:
-                    self._after_write()
-                    echoes = await watch.wait(ECHO_TIMEOUT)
+                    self._conclude(judged, watch.words, context)
+                    raise
+                finally:
+                    watch.close()
+                echoes = watch.words
 
-            records = self._records(judged, echoes)
-            # Nothing moves for a write never sent: the old words are still held.
-            if self._hold(judged, echoes):
-                self._after_write()
-            for record in records:
-                self.write_log.append(record)
-                self._fire_written(record, context)
+            records = self._conclude(judged, echoes, context)
 
         if offline or failure is not None:
             raise self._not_sent_error(items, held, records) from failure
@@ -569,40 +620,54 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             if record["outcome"] != "applied":
                 raise self._write_error(record)
 
+    def _conclude(
+        self,
+        judged: list[tuple[_WriteItem, list[int]]],
+        echoes: Mapping[Slot, int | None],
+        context: Context | None,
+    ) -> list[dict[str, Any]]:
+        """Judge each register, hold what the controller holds, and report it."""
+        records = self._records(judged, echoes)
+        # Nothing moves for a write never sent: the old words are still held.
+        if self._hold(judged, echoes):
+            self._after_write()
+        for record in records:
+            self.write_log.append(record)
+            self._fire_written(record, context)
+        return records
+
     def _hold(
         self,
         judged: list[tuple[_WriteItem, list[int]]],
-        echoes: dict[tuple[Table, int], int | None],
+        echoes: Mapping[Slot, int | None],
     ) -> bool:
-        """Hold each register's echo, or the words before the write if none came.
+        """Hold each register's last word, or the words before the write if none came.
 
         A write is shown at once; once it is judged the entity shows what the
         controller holds, not a change the unit never made.
         """
-        words: dict[tuple[Table, int], int] = {}
+        words: dict[Slot, int] = {}
         for item, old in judged:
-            got = [echoes.get(slot) for slot in item.slots]
-            kept = old if None in got else got
-            words.update(zip(item.slots, kept, strict=True))
+            got = item.got(echoes)
+            words.update(zip(item.slots, old if got is None else got, strict=True))
         return self.client.hold(words)
 
     @staticmethod
     def _records(
         judged: list[tuple[_WriteItem, list[int]]],
-        echoes: dict[tuple[Table, int], int | None],
+        echoes: Mapping[Slot, int | None],
     ) -> list[dict[str, Any]]:
         """One record per register: what was asked, what was seen, what came of it."""
         at = ha_dt.utcnow().isoformat()
         records: list[dict[str, Any]] = []
         for item, old in judged:
-            got = [echoes.get(slot) for slot in item.slots]
+            got = item.got(echoes)
             read_back = None
-            if None in got:
+            if got is None:
                 outcome = "no_answer"
             else:
-                words = [word for word in got if word is not None]
-                read_back = item.decode(words)
-                outcome = "applied" if item.matches(words) else "not_applied"
+                read_back = item.decode(got)
+                outcome = "applied" if item.matches(got) else "not_applied"
             records.append(
                 {
                     "at": at,
@@ -685,17 +750,11 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
 
         if reg.kind is Kind.U32:
             words = encode_u32(int(value))
-
-            async def send() -> None:
-                await self.client.write_multiple(reg.address, words)
         else:
             raw = int(round(value / reg.scale)) if reg.scale != 1.0 else int(value)
             words = [raw & 0xFFFF]
 
-            async def send() -> None:
-                await self.client.write_single(reg.address, words[0])
-
-        await self._reported_write([_WriteItem(key, reg.address, words, reg)], send, context)
+        await self._write([_WriteItem(key, reg.address, words, reg)], context)
 
     async def async_write_raw(
         self, table: str, address: int, value: int, context: Context | None = None
@@ -708,11 +767,7 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         # service code is still a secret, and a raw write of a timer a countdown.
         reg = _HOLDING_BY_ADDRESS.get(address)
         key = reg.key if reg else f"holding_{address}"
-
-        async def send() -> None:
-            await self.client.write_single(address, value)
-
-        await self._reported_write([_WriteItem(key, address, words, reg)], send, context)
+        await self._write([_WriteItem(key, address, words, reg)], context)
 
     async def async_stop_all_functions(self, context: Context | None = None) -> None:
         """Clear boost, circulation, overpressure, night and party at once.
@@ -725,11 +780,7 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             for key in _FUNCTION_TIMERS
             for reg in (BY_KEY[key],)
         ]
-
-        async def send() -> None:
-            await self.client.write_multiple(1, [0, 0, 0, 0, 0])
-
-        await self._reported_write(items, send, context)
+        await self._write(items, context)
 
     async def async_write_away(
         self, begin: int, end: int, context: Context | None = None
@@ -740,11 +791,7 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             _WriteItem("away_begin", 6, words[:2], BY_KEY["away_begin"]),
             _WriteItem("away_end", 8, words[2:], BY_KEY["away_end"]),
         ]
-
-        async def send() -> None:
-            await self.client.write_multiple(6, words)
-
-        await self._reported_write(items, send, context)
+        await self._write(items, context)
 
     async def async_clear_away(self, context: Context | None = None) -> None:
         """Clear the away period: both timestamps to 0."""

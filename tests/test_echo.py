@@ -18,10 +18,16 @@ from tests.conftest import (
 from tests.test_boot import _client, _placeholders
 
 HOLD0 = (Table.HOLDING, 0)
+HOLD1 = (Table.HOLDING, 1)
 
 
 def fire(hass: HomeAssistant, controller, ch: Channel, payload: str) -> None:
     async_fire_mqtt_message(hass, controller.topic(ch), payload)
+
+
+def echoed(*slots):
+    """Done once each of `slots` has a word, whatever the word."""
+    return lambda words: all(slot in words for slot in slots)
 
 
 async def test_watch_collects_the_echo_of_each_slot(
@@ -31,7 +37,7 @@ async def test_watch_collects_the_echo_of_each_slot(
     ch = controller.channel_at(*HOLD0)
     watch = client.watch([HOLD0])
     fire(hass, controller, ch, "3")
-    assert await watch.wait(1) == {HOLD0: 3}
+    assert await watch.wait(1, echoed(HOLD0)) == {HOLD0: 3}
 
 
 async def test_an_echo_before_wait_is_kept(
@@ -41,7 +47,7 @@ async def test_an_echo_before_wait_is_kept(
     watch = client.watch([HOLD0])
     fire(hass, controller, controller.channel_at(*HOLD0), "2")
     await hass.async_block_till_done()
-    assert await watch.wait(0.01) == {HOLD0: 2}
+    assert await watch.wait(0.01, echoed(HOLD0)) == {HOLD0: 2}
 
 
 async def test_an_unchanged_value_still_counts_as_an_echo(
@@ -51,7 +57,7 @@ async def test_an_unchanged_value_still_counts_as_an_echo(
     held = client.words_for(*HOLD0, 1)[0]
     watch = client.watch([HOLD0])
     fire(hass, controller, controller.channel_at(*HOLD0), str(held))
-    assert await watch.wait(0.01) == {HOLD0: held}
+    assert await watch.wait(0.01, echoed(HOLD0)) == {HOLD0: held}
 
 
 async def test_a_scaled_float_echo_decodes_to_the_raw_word(
@@ -73,7 +79,8 @@ async def test_a_scaled_float_echo_decodes_to_the_raw_word(
     await settle(hass)
     watch = _client(hass, entry).watch([(Table.HOLDING, 10)])
     fire(hass, fake, fake.channel_at(Table.HOLDING, 10), "24.50")
-    assert await watch.wait(0.01) == {(Table.HOLDING, 10): 245}
+    assert await watch.wait(0.01, echoed((Table.HOLDING, 10))) == {
+        (Table.HOLDING, 10): 245}
 
 
 async def test_a_u32_echo_gives_both_words(
@@ -85,16 +92,16 @@ async def test_a_u32_echo_gives_both_words(
     watch = client.watch(slots)
     ch = controller.channel_at(Table.HOLDING, 6)
     fire(hass, controller, ch, str(join_u32(0x0001, 0x0002, "hi_lo")))
-    assert await watch.wait(0.01) == {slots[0]: 1, slots[1]: 2}
+    assert await watch.wait(0.01, echoed(*slots)) == {slots[0]: 1, slots[1]: 2}
 
 
 async def test_no_echo_is_none_after_the_timeout(
     hass: HomeAssistant, setup_integration, controller
 ):
     client = _client(hass, setup_integration)
-    watch = client.watch([HOLD0, (Table.HOLDING, 1)])
+    watch = client.watch([HOLD0, HOLD1])
     fire(hass, controller, controller.channel_at(*HOLD0), "1")
-    assert await watch.wait(0.01) == {HOLD0: 1, (Table.HOLDING, 1): None}
+    assert await watch.wait(0.01, echoed(HOLD0, HOLD1)) == {HOLD0: 1, HOLD1: None}
 
 
 async def test_wait_removes_the_watch(
@@ -102,7 +109,7 @@ async def test_wait_removes_the_watch(
 ):
     client = _client(hass, setup_integration)
     watch = client.watch([HOLD0])
-    await watch.wait(0.01)
+    await watch.wait(0.01, echoed(HOLD0))
     assert client._watches == []
     watch.close()
 
@@ -116,7 +123,7 @@ async def test_a_boot_placeholder_is_not_an_echo(
     watch = client.watch([HOLD0])
     _placeholders(hass, controller)
     await settle(hass)
-    assert await watch.wait(0.01) == {HOLD0: None}
+    assert await watch.wait(0.01, echoed(HOLD0)) == {HOLD0: None}
 
 
 async def test_the_fake_controller_echoes_a_command(
@@ -128,7 +135,7 @@ async def test_the_fake_controller_echoes_a_command(
         "fan", "set_preset_mode",
         {"entity_id": "fan.jablotron_futura", "preset_mode": "auto"}, blocking=True,
     )
-    assert (await watch.wait(0.01))[HOLD0] is not None
+    assert (await watch.wait(0.01, echoed(HOLD0)))[HOLD0] is not None
 
 
 async def test_a_silent_fake_controller_does_not_echo(
@@ -138,4 +145,32 @@ async def test_a_silent_fake_controller_does_not_echo(
     client = _client(hass, setup_integration)
     watch = client.watch([HOLD0])
     await client.write_single(0, 1)
-    assert await watch.wait(0.01) == {HOLD0: None}
+    assert await watch.wait(0.01, echoed(HOLD0)) == {HOLD0: None}
+
+
+async def test_wait_ends_early_only_once_until_holds(
+    hass: HomeAssistant, setup_integration, controller
+):
+    """A word that is not the one awaited -- a timer's routine count -- waits on."""
+    client = _client(hass, setup_integration)
+    ch = controller.channel_at(*HOLD0)
+    watch = client.watch([HOLD0])
+    fire(hass, controller, ch, "3")
+    hass.loop.call_later(0.02, fire, hass, controller, ch, "2")
+
+    started = hass.loop.time()
+    words = await watch.wait(5, lambda words: words.get(HOLD0) == 2)
+
+    assert words == {HOLD0: 2}
+    assert hass.loop.time() - started < 1
+
+
+async def test_a_slot_keeps_its_last_word(
+    hass: HomeAssistant, setup_integration, controller
+):
+    client = _client(hass, setup_integration)
+    ch = controller.channel_at(*HOLD0)
+    watch = client.watch([HOLD0])
+    fire(hass, controller, ch, "3")
+    fire(hass, controller, ch, "4")
+    assert await watch.wait(0.01, lambda _words: False) == {HOLD0: 4}

@@ -28,7 +28,9 @@ DEFAULT_CLIENT_ID: Final = "i3"
 DEFAULT_SLAVE: Final = 1
 DEFAULT_HEARTBEAT_TIMEOUT: Final = 240
 
-# Nothing is polled; the periodic refresh only re-checks the heartbeat.
+# Nothing is polled; the periodic refresh only re-checks the heartbeat. The
+# last-successful-read sensor's state moves at most this often, too: the time it
+# shows moves with every published value, up to one a second.
 LIVENESS_INTERVAL: Final = 30
 # A polling round arrives as a burst of publishes; decode once per burst.
 PUBLISH_DEBOUNCE: Final = 0.5
@@ -41,9 +43,11 @@ STORE_SAVE_DELAY: Final = 30
 # Modbus integration's event.
 EVENT_WRITTEN: Final = f"{DOMAIN}_written"
 
-# The controller answers a command by publishing the register's new value, in
-# about a second; a write with no answer by then is reported as such. The same
-# deadline as the platform's check of other i3 commands.
+# The controller publishes a channel when its value changes: about a second
+# after a command that changes it. Only an echo of what was written ends the
+# wait sooner; at this deadline each register is judged on the last word it
+# published, or as no answer. The same deadline as the platform's check of other
+# i3 commands.
 ECHO_TIMEOUT: Final = 10
 
 # A countdown timer starts counting the moment it is written, so its echo may
