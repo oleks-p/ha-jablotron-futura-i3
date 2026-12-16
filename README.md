@@ -135,6 +135,54 @@ Every service takes an optional `device_id`, needed only with more than one unit
 | `unlock_service` | Not available: the service registers have no channel. |
 | `write_register` | Write a holding register that has a channel but no entity. |
 
+## Events
+
+`jablotron_futura_i3_written` fires once for every register a write was asked to
+change, after the controller's echo has been waited for and before any error
+reaches the caller, so an automation can hear a command the unit did not take,
+whether a person or a schedule sent it. Fields: `entry_id`, `at` (UTC, ISO),
+`key` (the register's key, or `holding_<address>` for one the map does not
+model), `table`, `address`, `old` (the value held before the write), `new` (the
+value written), `read_back` (the controller's echo, `null` if none came),
+`applied` (true only for `applied`) and `outcome`:
+
+| `outcome` | When |
+|---|---|
+| `applied` | the controller's echo is the value written |
+| `not_applied` | an echo came, but it is not the value written |
+| `no_answer` | no echo came within the wait |
+
+A write is judged by the controller's echo, because the controller publishes a
+channel when its value changes and answers a command with the value it then
+holds. Some writes are sent and **not reported**, because there is nothing to
+judge them by:
+
+- **The service code.** Its register reads back a lock state, not what was
+  written, and the code is a secret: it is never put in an event, a log or the
+  diagnostics.
+- **A register whose value was never published.** Without a word held, there is
+  nothing to compare the echo with.
+- **A write that changes nothing.** The controller publishes only on change, so
+  a value equal to the one held produces no echo to wait for. It is still sent,
+  as the held word may be stale.
+
+A write that does not go out at all, because the controller is silent or the
+command could not be published, sends nothing and raises an error to the caller,
+after reporting `no_answer` for the registers it could have judged. When a
+write is not applied or gets no answer, the entity goes back to the word the
+controller held, rather than showing a change the unit never made. One write
+runs at a time, so two writes to one register cannot take each other's echo for
+their own. The diagnostics carry the last 20 writes in the same form.
+
+The diagnostic sensor **Last successful read**
+(`sensor.jablotron_futura_last_successful_read`) holds the time the controller
+last gave a reading of the unit: any published value that was not a boot
+placeholder, or a channel reporting a good read. The entities keep their last
+values when the unit stops answering, so this is what shows whether it has
+answered since an event. It stays available while the controller is silent,
+showing the last time it answered, and is unknown after a Home Assistant restart
+until the first value arrives.
+
 ## Options
 
 - **Heartbeat timeout** (default 240 s, minimum 180: heartbeats are round-robin

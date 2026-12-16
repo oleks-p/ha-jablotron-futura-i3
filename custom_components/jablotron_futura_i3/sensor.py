@@ -107,6 +107,14 @@ DERIVED: tuple[SensorEntityDescription, ...] = (
         icon="mdi:chart-line",
     ),
     SensorEntityDescription(
+        key="last_successful_read",
+        translation_key="last_successful_read",
+        name="Last successful read",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:clock-check-outline",
+    ),
+    SensorEntityDescription(
         key="temp_mean_indoor",
 
         translation_key="temp_mean_indoor",
@@ -243,7 +251,10 @@ async def async_setup_entry(
     polled = coordinator.polled_keys
 
     entities: list[SensorEntity] = [
-        FuturaSensor(coordinator, desc) for desc in DERIVED
+        FuturaLastReadSensor(coordinator, desc)
+        if desc.key == "last_successful_read"
+        else FuturaSensor(coordinator, desc)
+        for desc in DERIVED
     ]
     entities += [
         FuturaValveCountSensor(coordinator, side, label)
@@ -269,6 +280,26 @@ class FuturaSensor(FuturaEntity, SensorEntity):
     @property
     def native_value(self) -> Any:
         return self.coordinator.data.get(self.entity_description.key)
+
+
+class FuturaLastReadSensor(FuturaEntity, SensorEntity):
+    """When the controller last gave a reading of the unit.
+
+    The entities keep their last values when the unit stops answering, so
+    nothing else shows whether it still does; whatever wants to know whether it
+    has answered since an event compares against this.
+    """
+
+    @property
+    def available(self) -> bool:
+        # A silent controller is exactly when this is worth reading: it keeps
+        # the last time the unit answered, where an unavailable state would
+        # look like a change to whatever compares against it.
+        return True
+
+    @property
+    def native_value(self) -> Any:
+        return self.coordinator.client.last_read
 
 
 class FuturaSlotCountSensor(FuturaEntity, SensorEntity):

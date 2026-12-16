@@ -894,6 +894,9 @@
       "hw_revision": {
         "name": "Ревізія апаратної частини"
       },
+      "last_successful_read": {
+        "name": "Останнє успішне читання"
+      },
       "mac_address": {
         "name": "MAC-адреса"
       },

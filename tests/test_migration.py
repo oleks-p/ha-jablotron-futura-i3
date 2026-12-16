@@ -50,6 +50,16 @@ def _modbus_install(hass: HomeAssistant, golden) -> tuple[MockConfigEntry, str]:
             device_id=device.id,
             disabled_by=er.RegistryEntryDisabler.INTEGRATION if row["disabled"] else None,
         )
+    # The Modbus integration's own last-read sensor (0.8.0), which the golden
+    # file predates; this integration carries it under the same unique id.
+    ent_reg.async_get_or_create(
+        "sensor",
+        MODBUS_DOMAIN,
+        f"{SERIAL}_last_successful_read",
+        suggested_object_id="jablotron_futura_last_successful_read",
+        config_entry=old,
+        device_id=device.id,
+    )
     # After the rows: an area on the device would otherwise prefix their ids.
     dev_reg.async_update_device(device.id, area_id=area.id)
     ent_reg.async_update_entity(SUPPLY, area_id=area.id, name="Supply (mine)")

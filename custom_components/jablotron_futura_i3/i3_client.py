@@ -48,11 +48,13 @@ import logging
 import math
 import time
 from collections.abc import Callable, Iterable
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components import mqtt
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.event import async_call_later
+from homeassistant.util import dt as dt_util
 
 from .i3_layout import Channel
 from .registers import Table
@@ -337,6 +339,10 @@ class FuturaI3Client:
         self._unsubs: list[Callable[[], None]] = []
         self._watches: list[EchoWatch] = []
         self._listeners: list[Callable[[], None]] = []
+        #: When the controller last gave a reading of the unit: a published value
+        #: that was not a boot placeholder, or a channel reporting a good read.
+        #: Not persisted: unknown after a restart until the first one arrives.
+        self.last_read: datetime | None = None
         self._seed_static()
 
     # -- identity ------------------------------------------------------------
@@ -530,7 +536,11 @@ class FuturaI3Client:
             number = parse_number(msg.payload)
             if number is None:
                 return
-            if self.apply(ch, number):
+            before = self.last_read
+            moved = self.apply(ch, number)
+            # A value equal to the held word moves nothing in the cache, but it
+            # is still an answer, and the last-read sensor shows it.
+            if moved or self.last_read is not before:
                 self._notify()
 
         return handle
@@ -541,6 +551,9 @@ class FuturaI3Client:
             number = parse_number(msg.payload)
             if number is None:
                 return
+            if number:
+                self.last_read = dt_util.utcnow()
+                self._notify()
             boot = self._booting.get(ch.point)
             if boot is not None:
                 if not number:
@@ -688,6 +701,7 @@ class FuturaI3Client:
             pending = self._zero_confirm.pop(ch.point, None)
             if pending is not None:
                 pending()
+        self.last_read = dt_util.utcnow()
         # A value the controller publishes outside a boot is a read that
         # worked, whatever `available` said last. The controller publishes
         # `available` only when it changes, and after a boot it can leave a

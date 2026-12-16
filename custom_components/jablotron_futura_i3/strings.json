@@ -894,6 +894,9 @@
       "hw_revision": {
         "name": "Hardware revision"
       },
+      "last_successful_read": {
+        "name": "Last successful read"
+      },
       "mac_address": {
         "name": "MAC address"
       },

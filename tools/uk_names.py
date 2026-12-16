@@ -84,6 +84,7 @@ ONE_OFF: dict[str, str] = {
     "heating_power": "Потужність донагрівача",
     "filter_wear": "Забруднення фільтра",
     "performance_factor": "Коефіцієнт ефективності",
+    "last_successful_read": "Останнє успішне читання",
     
     # ── modes and timers ──────────────────────────────────────────────────
     "ventilation": "Рівень вентиляції",
